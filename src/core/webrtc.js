@@ -9,47 +9,52 @@ export class WebRTCManager {
     this.controlChannel = null;
     this.transferChannel = null;
     this.isHost = false;
-    
+    this.pendingIceCandidates = [];
+    this.isClosed = false;
+
     // Callbacks
     this.onConnectionStateChange = null;
+    this.onControlOpen = null;
     this.onControlMessage = null;
     this.onTransferMessage = null;
     this.onTransferBufferedAmountLow = null;
     this.onPubkeyReceived = null;
+    this.onError = null;
   }
 
   async init(roomCode, isHost) {
     this.isHost = isHost;
+    this.isClosed = false;
+    this.pendingIceCandidates = [];
+
     await this.signaling.connect();
 
     this.signaling.on('peer_joined', () => {
-      console.log('Peer joined! isHost:', isHost);
-      // If WebRTC is already active, peer temporarily lost signaling and reconnected. Don't reset.
-      if (this.pc && (this.pc.connectionState === 'connected' || this.pc.connectionState === 'connecting')) {
-        console.warn('Ignoring peer_joined because WebRTC is already active.');
+      if (this.isClosed) return;
+      if (
+        this.pc &&
+        (this.pc.connectionState === 'connected' || this.pc.connectionState === 'connecting')
+      ) {
         return;
       }
 
-      if (isHost) {
-        // Host initiates the connection when peer joins
+      if (this.isHost) {
         this.createPeerConnection();
         this.createOffer();
       }
     });
 
-    // FIX: Unwrap the relay message — the server sends { type: 'relay', payload: {...} }
-    // We need to pass payload (the inner object), not the full message
     this.signaling.on('relay', async (msg) => {
-      console.log('Relay received:', msg.payload?.type);
+      if (this.isClosed) return;
       await this.handleSignalingMessage(msg.payload);
     });
-    
+
     this.signaling.on('peer_left', () => {
-      console.log('Peer left');
-      
-      // If WebRTC is active, a signaling drop (like mobile backgrounding) shouldn't kill P2P immediately.
-      if (this.pc && (this.pc.connectionState === 'connected' || this.pc.connectionState === 'connecting')) {
-        console.warn('Ignoring peer_left because WebRTC is active. Trusting WebRTC state instead.');
+      if (this.isClosed) return;
+      if (
+        this.pc &&
+        (this.pc.connectionState === 'connected' || this.pc.connectionState === 'connecting')
+      ) {
         return;
       }
 
@@ -61,24 +66,25 @@ export class WebRTCManager {
 
     this.signaling.on('error', (msg) => {
       console.error('Signaling error:', msg.message);
+      if (this.onError) {
+        this.onError(new Error(msg.message || 'Signaling error'));
+      }
     });
 
     if (isHost) {
-      this.signaling.createRoom(roomCode);
+      await this.signaling.createRoom(roomCode);
     } else {
-      this.signaling.joinRoom(roomCode);
+      await this.signaling.joinRoom(roomCode);
     }
   }
 
   createPeerConnection() {
-    if (this.pc) return;
+    if (this.pc || this.isClosed) return;
 
-    console.log('Creating RTCPeerConnection...');
     this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
 
     this.pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        console.log('Sending ICE candidate');
+      if (event.candidate && !this.isClosed) {
         this.signaling.relay({
           type: 'ice_candidate',
           candidate: event.candidate
@@ -87,7 +93,7 @@ export class WebRTCManager {
     };
 
     this.pc.onconnectionstatechange = () => {
-      console.log('Connection state:', this.pc.connectionState);
+      if (!this.pc || this.isClosed) return;
       if (this.onConnectionStateChange) {
         this.onConnectionStateChange(this.pc.connectionState);
       }
@@ -95,7 +101,6 @@ export class WebRTCManager {
 
     this.pc.ondatachannel = (event) => {
       const channel = event.channel;
-      console.log('Received data channel:', channel.label);
       if (channel.label === 'control') {
         this.setupControlChannel(channel);
       } else if (channel.label === 'transfer') {
@@ -103,9 +108,7 @@ export class WebRTCManager {
       }
     };
 
-    // If host, create channels
     if (this.isHost) {
-      console.log('Creating data channels (host)');
       this.setupControlChannel(this.pc.createDataChannel('control', { ordered: true }));
       this.setupTransferChannel(this.pc.createDataChannel('transfer', { ordered: true }));
     }
@@ -115,7 +118,9 @@ export class WebRTCManager {
     this.controlChannel = channel;
     this.controlChannel.binaryType = 'arraybuffer';
     this.controlChannel.onopen = () => {
-      console.log('Control channel open');
+      if (this.onControlOpen) {
+        this.onControlOpen();
+      }
     };
     this.controlChannel.onmessage = (event) => {
       if (this.onControlMessage) {
@@ -127,12 +132,8 @@ export class WebRTCManager {
   setupTransferChannel(channel) {
     this.transferChannel = channel;
     this.transferChannel.binaryType = 'arraybuffer';
-    
-    // For flow control
     this.transferChannel.bufferedAmountLowThreshold = 256 * 1024; // 256KB
-    this.transferChannel.onopen = () => {
-      console.log('Transfer channel open');
-    };
+
     this.transferChannel.onbufferedamountlow = () => {
       if (this.onTransferBufferedAmountLow) {
         this.onTransferBufferedAmountLow();
@@ -146,82 +147,116 @@ export class WebRTCManager {
     };
   }
 
-  async handleSignalingMessage(payload) {
-    if (!payload || !payload.type) {
-      console.warn('Received invalid signaling payload:', payload);
-      return;
+  async _flushPendingIceCandidates() {
+    if (!this.pc || !this.pc.remoteDescription) return;
+    while (this.pendingIceCandidates.length > 0) {
+      const candidate = this.pendingIceCandidates.shift();
+      try {
+        await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (e) {
+        console.error('Error adding queued ICE candidate:', e);
+      }
     }
+  }
 
-    if (payload.type === 'offer') {
-      console.log('Received SDP offer');
-      this.createPeerConnection();
-      await this.pc.setRemoteDescription(new RTCSessionDescription(payload.offer));
-      const answer = await this.pc.createAnswer();
-      await this.pc.setLocalDescription(answer);
-      console.log('Sending SDP answer');
-      this.signaling.relay({ type: 'answer', answer });
-      
-    } else if (payload.type === 'answer') {
-      console.log('Received SDP answer');
-      await this.pc.setRemoteDescription(new RTCSessionDescription(payload.answer));
-      
-    } else if (payload.type === 'ice_candidate') {
-      if (this.pc) {
-        try {
+  async handleSignalingMessage(payload) {
+    if (!payload || !payload.type || this.isClosed) return;
+
+    try {
+      if (payload.type === 'offer') {
+        this.createPeerConnection();
+        if (this.pc.signalingState !== 'stable') {
+          await Promise.all([
+            this.pc.setLocalDescription({ type: 'rollback' }),
+            this.pc.setRemoteDescription(new RTCSessionDescription(payload.offer))
+          ]);
+        } else {
+          await this.pc.setRemoteDescription(new RTCSessionDescription(payload.offer));
+        }
+        await this._flushPendingIceCandidates();
+
+        const answer = await this.pc.createAnswer();
+        await this.pc.setLocalDescription(answer);
+        this.signaling.relay({ type: 'answer', answer });
+      } else if (payload.type === 'answer') {
+        if (!this.pc || this.pc.signalingState !== 'have-local-offer') return;
+        await this.pc.setRemoteDescription(new RTCSessionDescription(payload.answer));
+        await this._flushPendingIceCandidates();
+      } else if (payload.type === 'ice_candidate') {
+        if (!payload.candidate) return;
+        if (!this.pc || !this.pc.remoteDescription) {
+          this.pendingIceCandidates.push(payload.candidate);
+        } else {
           await this.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
-        } catch (e) {
-          console.error('Error adding ICE candidate', e);
+        }
+      } else if (payload.type === 'pubkey') {
+        if (this.onPubkeyReceived) {
+          this.onPubkeyReceived(payload.pubkey);
         }
       }
-      
-    } else if (payload.type === 'pubkey') {
-      console.log('Received peer public key');
-      if (this.onPubkeyReceived) {
-        this.onPubkeyReceived(payload.pubkey);
-      }
+    } catch (e) {
+      console.error('Signaling message handling error:', e);
     }
   }
 
   async createOffer() {
-    const offer = await this.pc.createOffer();
-    await this.pc.setLocalDescription(offer);
-    console.log('Sending SDP offer');
-    this.signaling.relay({ type: 'offer', offer });
+    if (!this.pc || this.isClosed) return;
+    try {
+      const offer = await this.pc.createOffer();
+      await this.pc.setLocalDescription(offer);
+      this.signaling.relay({ type: 'offer', offer });
+    } catch (e) {
+      console.error('Failed to create offer:', e);
+      if (this.onError) this.onError(e);
+    }
   }
-  
+
   sendPubkey(pubkeyJwk) {
-    console.log('Sending public key via signaling');
     this.signaling.relay({ type: 'pubkey', pubkey: pubkeyJwk });
   }
 
   sendControlMessage(dataBuffer) {
     if (this.controlChannel && this.controlChannel.readyState === 'open') {
       this.controlChannel.send(dataBuffer);
-    } else {
-      console.warn('Control channel not open. State:', this.controlChannel?.readyState);
+      return true;
     }
+    console.warn('Control channel not open. State:', this.controlChannel?.readyState);
+    return false;
   }
 
   sendTransferMessage(dataBuffer) {
     if (this.transferChannel && this.transferChannel.readyState === 'open') {
       this.transferChannel.send(dataBuffer);
+      return true;
     }
+    return false;
   }
 
   getTransferBufferedAmount() {
     return this.transferChannel ? this.transferChannel.bufferedAmount : 0;
   }
-  
-  getTransferLowThreshold() {
-    return this.transferChannel ? this.transferChannel.bufferedAmountLowThreshold : 0;
-  }
 
   close() {
-    if (this.controlChannel) this.controlChannel.close();
-    if (this.transferChannel) this.transferChannel.close();
-    if (this.pc) this.pc.close();
+    this.isClosed = true;
+    this.pendingIceCandidates = [];
+    if (this.controlChannel) {
+      this.controlChannel.onopen = null;
+      this.controlChannel.onmessage = null;
+      this.controlChannel.close();
+    }
+    if (this.transferChannel) {
+      this.transferChannel.onbufferedamountlow = null;
+      this.transferChannel.onmessage = null;
+      this.transferChannel.close();
+    }
+    if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.onconnectionstatechange = null;
+      this.pc.ondatachannel = null;
+      this.pc.close();
+    }
     this.signaling.disconnect();
-    
+
     this.pc = null;
     this.controlChannel = null;
     this.transferChannel = null;

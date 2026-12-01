@@ -1,17 +1,16 @@
-FROM node:18-alpine
+FROM node:20-alpine
 
 WORKDIR /app
 
-# Copy server package files and install dependencies
 COPY server/package*.json ./
-RUN npm install
+RUN npm install --omit=dev
 
-# Copy the server source code
 COPY server/ ./
 
-# Expose the signaling port (Hugging Face expects 7860 by default)
 EXPOSE 7860
 ENV PORT=7860
 
-# Start the server
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:${PORT}/health || exit 1
+
 CMD ["node", "index.js"]

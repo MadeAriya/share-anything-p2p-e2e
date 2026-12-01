@@ -70,7 +70,7 @@ export class SettingsScreen {
       const ttlMs = parseInt(e.target.value, 10);
       HistoryManager.saveTTL(ttlMs);
       const selected = ttlOptions.find((opt) => opt.value === ttlMs);
-      toast(`History retention set to "${selected ? selected.label : 'Unknown'}"`);
+      toast.success(`History retention set to "${selected ? selected.label : 'Unknown'}"`);
     });
 
     // Clear all history button
@@ -88,10 +88,10 @@ export class SettingsScreen {
           await historyManager.init();
           await historyManager.clearAll();
         }
-        toast('All history cleared');
+        toast.success('All history cleared');
       } catch (err) {
         console.error('Failed to clear history:', err);
-        toast('Failed to clear history');
+        toast.error('Failed to clear history');
       }
     });
   }

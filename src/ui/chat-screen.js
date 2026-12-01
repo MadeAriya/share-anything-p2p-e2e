@@ -2,11 +2,23 @@
 import { formatBytes } from '../utils/helpers.js';
 import { toast } from './toast.js';
 
+function escapeHTML(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export class ChatScreen {
   constructor(app) {
     this.app = app;
     this.element = document.createElement('div');
     this.element.className = 'screen chat-screen';
+    this.objectUrls = [];
+    this._boundGlobalPaste = this.handleGlobalPaste.bind(this);
+    document.addEventListener('paste', this._boundGlobalPaste);
     this.render();
   }
 
@@ -22,7 +34,7 @@ export class ChatScreen {
         </div>
         
         <div class="history-area" id="history-area">
-          <div style="text-align: center; color: var(--text-secondary); opacity: 0.5; margin-top: auto; margin-bottom: auto;">
+          <div class="empty-history-state" style="text-align: center; color: var(--text-secondary); opacity: 0.5; margin-top: auto; margin-bottom: auto;">
             Connection established. Messages and files are end-to-end encrypted.
           </div>
         </div>
@@ -54,7 +66,6 @@ export class ChatScreen {
       this.app.disconnect();
     });
 
-    // --- Text input ---
     const textInput = this.element.querySelector('#text-input');
     const btnSend = this.element.querySelector('#btn-send');
 
@@ -75,85 +86,95 @@ export class ChatScreen {
       }
     });
 
-    // --- Clipboard button ---
     const btnPaste = this.element.querySelector('#btn-paste');
     btnPaste.addEventListener('click', async () => {
       try {
+        const imageBlob = await this.app.clipboard.readImage();
+        if (imageBlob) {
+          const ext = imageBlob.type.split('/')[1] || 'png';
+          const file = new File([imageBlob], `clipboard-image-${Date.now()}.${ext}`, {
+            type: imageBlob.type || 'image/png'
+          });
+          await this.app.sendFile(file);
+          return;
+        }
+
         const text = await this.app.clipboard.readText();
         if (text) {
           this.app.sendText(text);
           this.addMessageToHistory(text, 'sent');
         } else {
-          toast.info("Clipboard is empty.");
+          toast.info('Clipboard is empty.');
         }
-      } catch (e) {
-        toast.error("Failed to read clipboard. Check permissions.");
+      } catch {
+        toast.error('Failed to read clipboard. Check browser permissions or paste directly.');
       }
     });
 
-    // --- File button ---
     const btnFile = this.element.querySelector('#btn-file');
     const fileInput = this.element.querySelector('#file-input');
-    
+
     btnFile.addEventListener('click', () => {
       fileInput.click();
     });
 
     fileInput.addEventListener('change', (e) => {
-      if (e.target.files.length > 0) {
+      if (e.target.files && e.target.files.length > 0) {
         this.app.sendFile(e.target.files[0]);
       }
       e.target.value = '';
     });
-
-    // --- Global Ctrl+V paste (only when text input is NOT focused) ---
-    document.addEventListener('paste', this.handleGlobalPaste.bind(this));
   }
 
   handleGlobalPaste(e) {
     if (!this.element.classList.contains('active')) return;
-    
-    // Ignore global paste if user is typing in the input field
-    if (document.activeElement === this.element.querySelector('#text-input')) return;
-    
-    const items = e.clipboardData.items;
-    let fileFound = false;
-    
+
+    const textInput = this.element.querySelector('#text-input');
+    if (document.activeElement === textInput) return;
+
+    const items = e.clipboardData?.items;
+    if (!items) return;
+
     for (const item of items) {
       if (item.kind === 'file') {
         const file = item.getAsFile();
         if (file) {
           this.app.sendFile(file);
-          fileFound = true;
-          break;
+          return;
         }
       }
     }
-    
-    if (!fileFound) {
-      const text = e.clipboardData.getData('text');
-      if (text) {
-        this.app.sendText(text);
-        this.addMessageToHistory(text, 'sent');
-      }
+
+    const text = e.clipboardData.getData('text');
+    if (text) {
+      this.app.sendText(text);
+      this.addMessageToHistory(text, 'sent');
+    }
+  }
+
+  clearHistory() {
+    this.objectUrls.forEach((url) => URL.revokeObjectURL(url));
+    this.objectUrls = [];
+    const historyArea = this.element.querySelector('#history-area');
+    if (historyArea) {
+      historyArea.innerHTML = `
+        <div class="empty-history-state" style="text-align: center; color: var(--text-secondary); opacity: 0.5; margin-top: auto; margin-bottom: auto;">
+          Connection established. Messages and files are end-to-end encrypted.
+        </div>
+      `;
     }
   }
 
   addMessageToHistory(text, type = 'received') {
     const historyArea = this.element.querySelector('#history-area');
-    
-    // Remove empty state message if exists
-    const emptyState = historyArea.querySelector('div[style*="text-align: center"]');
+    const emptyState = historyArea.querySelector('.empty-history-state');
     if (emptyState) emptyState.remove();
 
     const msgEl = document.createElement('div');
     msgEl.className = `message ${type}`;
-    
-    // Escape HTML to prevent XSS
-    const escapedText = text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    
+
     msgEl.innerHTML = `
-      <div class="message-content">${escapedText}</div>
+      <div class="message-content">${escapeHTML(text)}</div>
       <div class="message-meta">
         <span>${new Date().toLocaleTimeString()}</span>
         ${type === 'received' ? '<span style="cursor:pointer; text-decoration:underline;" class="copy-trigger">Copy</span>' : ''}
@@ -162,9 +183,10 @@ export class ChatScreen {
 
     if (type === 'received') {
       msgEl.querySelector('.copy-trigger').addEventListener('click', () => {
-        this.app.clipboard.writeText(text)
-          .then(() => toast.success("Copied to clipboard"))
-          .catch(() => toast.error("Failed to copy"));
+        this.app.clipboard
+          .writeText(text)
+          .then(() => toast.success('Copied to clipboard'))
+          .catch(() => toast.error('Failed to copy'));
       });
     }
 
@@ -174,18 +196,19 @@ export class ChatScreen {
 
   createFileTransferElement(fileMeta, type = 'sending') {
     const historyArea = this.element.querySelector('#history-area');
-    const emptyState = historyArea.querySelector('div[style*="text-align: center"]');
+    const emptyState = historyArea.querySelector('.empty-history-state');
     if (emptyState) emptyState.remove();
 
-    const id = `file-${Date.now()}`;
+    const id = `file-${crypto.randomUUID()}`;
+    const safeName = escapeHTML(fileMeta.name || 'file');
     const el = document.createElement('div');
-    el.className = `file-item`;
+    el.className = 'file-item';
     el.id = id;
-    
+
     el.innerHTML = `
       <div class="file-icon">📄</div>
       <div class="file-details">
-        <div class="file-name" title="${fileMeta.name}">${fileMeta.name}</div>
+        <div class="file-name" title="${safeName}">${safeName}</div>
         <div class="file-size">${formatBytes(fileMeta.size)} • ${type === 'sending' ? 'Sending...' : 'Receiving...'} <span id="${id}-percent">0%</span></div>
         <div class="progress-container">
           <div class="progress-bar" id="${id}-progress"></div>
@@ -193,17 +216,17 @@ export class ChatScreen {
         <div id="${id}-actions" class="file-actions" style="margin-top: 0.5rem; display: none;"></div>
       </div>
     `;
-    
+
     historyArea.appendChild(el);
     this.scrollToBottom();
-    
-    const actionsContainer = document.getElementById(`${id}-actions`);
+
+    const actionsContainer = el.querySelector(`#${id}-actions`);
+    const progressEl = el.querySelector(`#${id}-progress`);
+    const percentEl = el.querySelector(`#${id}-percent`);
     let accepted = false;
 
     return {
       updateProgress: (percent) => {
-        const progressEl = document.getElementById(`${id}-progress`);
-        const percentEl = document.getElementById(`${id}-percent`);
         if (progressEl && percentEl) {
           progressEl.style.width = `${percent}%`;
           percentEl.textContent = `${percent}%`;
@@ -211,46 +234,44 @@ export class ChatScreen {
       },
       complete: (blob = null) => {
         const progressContainer = el.querySelector('.progress-container');
-        const percentEl = document.getElementById(`${id}-percent`);
         if (progressContainer) progressContainer.remove();
-        
+
         if (type === 'sending') {
           percentEl.textContent = 'Sent ✅';
         } else if (blob) {
-          percentEl.textContent = 'Ready to Assemble ⏳';
-          
-          // Show accept button before assembly
+          percentEl.textContent = 'Ready to Save ⏳';
           actionsContainer.style.display = 'block';
-          
+
           const acceptBtn = document.createElement('button');
           acceptBtn.className = 'btn btn-primary';
           acceptBtn.style.padding = '0.5rem';
-          acceptBtn.textContent = 'Accept & Assemble File';
-          
+          acceptBtn.textContent = 'Accept & Save File';
+
           acceptBtn.addEventListener('click', () => {
             if (accepted) return;
             accepted = true;
             acceptBtn.remove();
             percentEl.textContent = 'Received ✅';
-            
-            // Add download button
+
+            const url = URL.createObjectURL(blob);
+            this.objectUrls.push(url);
+
             const downloadBtn = document.createElement('button');
             downloadBtn.className = 'btn';
             downloadBtn.style.padding = '0.5rem';
             downloadBtn.textContent = 'Download File';
-            
-            const url = URL.createObjectURL(blob);
             downloadBtn.addEventListener('click', () => {
               const a = document.createElement('a');
               a.href = url;
-              a.download = fileMeta.name;
+              a.download = fileMeta.name || 'download';
+              document.body.appendChild(a);
               a.click();
+              document.body.removeChild(a);
             });
-            
+
             actionsContainer.appendChild(downloadBtn);
-            
-            // If image, show preview
-            if (fileMeta.mime.startsWith('image/')) {
+
+            if (fileMeta.mime && fileMeta.mime.startsWith('image/')) {
               const img = document.createElement('img');
               img.src = url;
               img.style.maxWidth = '100%';
@@ -261,7 +282,7 @@ export class ChatScreen {
               actionsContainer.appendChild(img);
             }
           });
-          
+
           actionsContainer.appendChild(acceptBtn);
         }
       }
@@ -270,6 +291,8 @@ export class ChatScreen {
 
   scrollToBottom() {
     const historyArea = this.element.querySelector('#history-area');
-    historyArea.scrollTop = historyArea.scrollHeight;
+    if (historyArea) {
+      historyArea.scrollTop = historyArea.scrollHeight;
+    }
   }
 }

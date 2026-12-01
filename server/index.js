@@ -1,70 +1,103 @@
 // server/index.js
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, WebSocket } from 'ws';
 import roomManager from './room-manager.js';
 import http from 'http';
 
-const PORT = process.env.PORT || 3001;
+const PORT = Number(process.env.PORT) || 3001;
+const HOST = '0.0.0.0';
+
+function extractClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  if (Array.isArray(forwarded) && forwarded.length > 0) {
+    return String(forwarded[0]).split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
 
 const server = http.createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', service: 'ClipSync Signaling Server' }));
     return;
   }
+
   res.writeHead(404);
   res.end();
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({
+  server,
+  maxPayload: 64 * 1024 // 64KB max signaling payload
+});
+
+wss.on('error', (err) => {
+  console.error('WebSocketServer error:', err);
+});
 
 wss.on('connection', (ws, req) => {
-  console.log('New client connected');
+  const clientIp = extractClientIp(req);
   let currentRoom = null;
-
-  // Extract client IP once at connection time
-  const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-
   ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
+  ws._cleanedUp = false;
+
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
 
   ws.on('message', (messageAsString) => {
     try {
       const msg = JSON.parse(messageAsString);
-      
+      if (!msg || typeof msg.type !== 'string') {
+        return sendTo(ws, { type: 'error', message: 'Invalid message format' });
+      }
+
       switch (msg.type) {
         case 'pong': {
           ws.isAlive = true;
           break;
         }
+
         case 'create_room': {
           const { code } = msg;
-          if (!code || typeof code !== 'string') {
+          if (!code || typeof code !== 'string' || code.length > 16) {
             return sendTo(ws, { type: 'error', message: 'Invalid room code' });
           }
           const created = roomManager.createRoom(code);
-          if (created) {
+          if (!created) {
+            return sendTo(ws, { type: 'error', message: 'Room already exists' });
+          }
+          const joinResult = roomManager.joinRoom(code, ws, clientIp);
+          if (joinResult.success) {
             currentRoom = code;
-            roomManager.joinRoom(code, ws);
             sendTo(ws, { type: 'room_created', code });
-            console.log(`Room created: ${code}`);
           } else {
-            sendTo(ws, { type: 'error', message: 'Room already exists' });
+            sendTo(ws, { type: 'error', message: joinResult.error });
           }
           break;
         }
-        
+
         case 'join_room': {
           const { code } = msg;
-          if (!code || typeof code !== 'string') {
+          if (!code || typeof code !== 'string' || code.length > 16) {
             return sendTo(ws, { type: 'error', message: 'Invalid room code' });
           }
-          const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-          const result = roomManager.joinRoom(code, ws, ip);
+          const result = roomManager.joinRoom(code, ws, clientIp);
           if (result.success) {
             currentRoom = code;
-            console.log(`Client joined room: ${code}`);
             const others = roomManager.getOtherClients(code, ws);
-            others.forEach(client => sendTo(client, { type: 'peer_joined' }));
+            others.forEach((client) => sendTo(client, { type: 'peer_joined' }));
             if (others.length > 0) {
               sendTo(ws, { type: 'peer_joined' });
             }
@@ -73,20 +106,20 @@ wss.on('connection', (ws, req) => {
           }
           break;
         }
-        
+
         case 'relay': {
           if (!currentRoom) {
             return sendTo(ws, { type: 'error', message: 'Not in a room' });
           }
           const others = roomManager.getOtherClients(currentRoom, ws);
-          others.forEach(client => sendTo(client, { 
-            type: 'relay', 
-            payload: msg.payload 
-          }));
+          others.forEach((client) =>
+            sendTo(client, {
+              type: 'relay',
+              payload: msg.payload
+            })
+          );
           break;
         }
-
-        // ── Presence / Auto-Discovery messages ──────────────────────
 
         case 'register_presence': {
           const { clientId, deviceName } = msg;
@@ -96,11 +129,7 @@ wss.on('connection', (ws, req) => {
           if (!deviceName || typeof deviceName !== 'string') {
             return sendTo(ws, { type: 'error', message: 'Invalid deviceName' });
           }
-
-          roomManager.registerPresence(clientIp, ws, clientId, deviceName);
-          console.log(`Presence registered: ${deviceName} (${clientId}) on IP ${clientIp}`);
-
-          // Broadcast updated nearby list to every client on this IP
+          roomManager.registerPresence(clientIp, ws, clientId.slice(0, 32), deviceName.slice(0, 64));
           broadcastNearbyUpdate(clientIp);
           break;
         }
@@ -117,23 +146,7 @@ wss.on('connection', (ws, req) => {
             return sendTo(ws, { type: 'error', message: 'Missing targetClientId or roomCode' });
           }
 
-          // Look up the sender's info so we can include fromClientId / fromDeviceName
-          const senderInfo = roomManager.findPresenceByClientId(msg.fromClientId || '');
-          // Also try to find by ws directly
-          let fromClientId = null;
-          let fromDeviceName = null;
-          // Search all presence entries for this ws
-          for (const [, group] of roomManager.presenceMap.entries()) {
-            for (const entry of group) {
-              if (entry.ws === ws) {
-                fromClientId = entry.clientId;
-                fromDeviceName = entry.deviceName;
-                break;
-              }
-            }
-            if (fromClientId) break;
-          }
-
+          const senderEntry = roomManager.findPresenceByWs(ws);
           const target = roomManager.findPresenceByClientId(targetClientId);
           if (!target) {
             return sendTo(ws, { type: 'error', message: 'Target device not found' });
@@ -141,16 +154,15 @@ wss.on('connection', (ws, req) => {
 
           sendTo(target.ws, {
             type: 'invite_received',
-            fromClientId,
-            fromDeviceName,
+            fromClientId: senderEntry?.clientId || null,
+            fromDeviceName: senderEntry?.deviceName || 'Nearby Device',
             roomCode
           });
-          console.log(`Invite sent from ${fromClientId} to ${targetClientId} for room ${roomCode}`);
           break;
         }
-        
+
         default:
-          console.warn(`Unknown message type: ${msg.type}. Raw:`, messageAsString.toString());
+          console.warn(`Unknown message type: ${msg.type}`);
       }
     } catch (e) {
       console.error('Failed to parse message:', e);
@@ -158,35 +170,29 @@ wss.on('connection', (ws, req) => {
     }
   });
 
-  ws.on('close', () => {
-    console.log('Client disconnected');
-    handleDisconnect(ws);
-  });
-
+  ws.on('close', () => handleDisconnect(ws));
   ws.on('error', (err) => {
-    console.error('WebSocket error:', err);
+    console.error('WebSocket client error:', err);
     handleDisconnect(ws);
   });
-
-  function handleDisconnect(disconnectedWs) {
-    // Clean up room membership
-    const { removedFromCode } = roomManager.removeClient(disconnectedWs);
-    if (removedFromCode) {
-      const others = roomManager.getOtherClients(removedFromCode, disconnectedWs);
-      others.forEach(client => sendTo(client, { type: 'peer_left' }));
-    }
-
-    // Clean up presence and notify remaining same-IP clients
-    const presenceIp = roomManager.removePresence(disconnectedWs);
-    if (presenceIp) {
-      broadcastNearbyUpdate(presenceIp);
-    }
-  }
 });
 
-/**
- * Broadcast an updated nearby_list to every client registered under the given IP.
- */
+function handleDisconnect(disconnectedWs) {
+  if (disconnectedWs._cleanedUp) return;
+  disconnectedWs._cleanedUp = true;
+
+  const { removedFromCode } = roomManager.removeClient(disconnectedWs);
+  if (removedFromCode) {
+    const others = roomManager.getOtherClients(removedFromCode, disconnectedWs);
+    others.forEach((client) => sendTo(client, { type: 'peer_left' }));
+  }
+
+  const presenceIp = roomManager.removePresence(disconnectedWs);
+  if (presenceIp) {
+    broadcastNearbyUpdate(presenceIp);
+  }
+}
+
 function broadcastNearbyUpdate(ip) {
   const allWs = roomManager.getPresenceWsByIp(ip);
   for (const clientWs of allWs) {
@@ -196,7 +202,7 @@ function broadcastNearbyUpdate(ip) {
 }
 
 function sendTo(ws, data) {
-  if (ws.readyState === 1) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
     try {
       ws.send(JSON.stringify(data));
     } catch (e) {
@@ -208,18 +214,9 @@ function sendTo(ws, data) {
 const interval = setInterval(() => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) {
-      console.log('Terminating dead connection');
-      const { removedFromCode } = roomManager.removeClient(ws);
-      if (removedFromCode) {
-        const others = roomManager.getOtherClients(removedFromCode, ws);
-        others.forEach(client => sendTo(client, { type: 'peer_left' }));
-      }
-      // Also clean up presence for dead connections
-      const presenceIp = roomManager.removePresence(ws);
-      if (presenceIp) {
-        broadcastNearbyUpdate(presenceIp);
-      }
-      return ws.terminate();
+      handleDisconnect(ws);
+      ws.terminate();
+      return;
     }
     ws.isAlive = false;
     sendTo(ws, { type: 'ping' });
@@ -230,6 +227,19 @@ wss.on('close', () => {
   clearInterval(interval);
 });
 
-server.listen(PORT, () => {
-  console.log(`Signaling server listening on port ${PORT}`);
+function shutdown() {
+  console.log('Shutting down signaling server...');
+  clearInterval(interval);
+  wss.clients.forEach((ws) => ws.terminate());
+  wss.close(() => {
+    server.close(() => process.exit(0));
+  });
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+server.listen(PORT, HOST, () => {
+  console.log(`Signaling server listening on ${HOST}:${PORT}`);
 });

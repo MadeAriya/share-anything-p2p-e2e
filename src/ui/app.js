@@ -21,18 +21,16 @@ export class App {
     };
     this.settings = new SettingsScreen(this);
     document.body.appendChild(this.settings.element);
-    
+
     this.clipboard = new ClipboardManager();
     this.webrtc = null;
     this.crypto = null;
     this.fileTransfer = null;
     this.history = new HistoryManager();
-    
-    // Discovery signaling (persistent connection for nearby devices)
+
     this.discoverySignaling = null;
-    
     this.activeTransferUI = null;
-    this.pendingShares = []; // Files/text from PWA share target
+    this.pendingShares = [];
 
     this.showScreen('room');
     this.clipboard.checkPermission();
@@ -58,10 +56,11 @@ export class App {
   }
 
   async _initDiscovery() {
+    if (this.discoverySignaling) return;
     try {
       this.discoverySignaling = new SignalingClient(SIGNALING_URL);
       await this.discoverySignaling.connect();
-      
+
       this.discoverySignaling.on('nearby_update', (msg) => {
         this.screens.room.updateNearbyDevices(msg.devices);
       });
@@ -71,21 +70,19 @@ export class App {
       });
 
       this.discoverySignaling.on('invite_received', (msg) => {
-        toast.info(`${msg.fromDeviceName} wants to connect!`);
-        // Auto-accept: Wait 500ms for Host to create room, then join
+        toast.info(`${msg.fromDeviceName || 'Nearby Device'} wants to connect!`);
+        if (this.discoverySignaling) {
+          this.discoverySignaling.disconnect();
+          this.discoverySignaling = null;
+        }
         setTimeout(() => {
-          if (this.discoverySignaling) {
-            this.discoverySignaling.disconnect();
-            this.discoverySignaling = null;
-          }
           this.joinRoom(msg.roomCode);
-        }, 500);
+        }, 300);
       });
 
-      // Request nearby devices
-      this.discoverySignaling.requestNearby();
+      await this.discoverySignaling.requestNearby();
     } catch (e) {
-      console.error('Discovery init failed:', e);
+      console.warn('Discovery init skipped:', e.message);
     }
   }
 
@@ -132,105 +129,129 @@ export class App {
       e.stopPropagation();
     };
 
-    ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
+    ['dragenter', 'dragover', 'dragleave', 'drop'].forEach((eventName) => {
       document.body.addEventListener(eventName, preventDefaults, false);
     });
 
     let dragCounter = 0;
 
-    document.body.addEventListener('dragenter', (e) => {
-      dragCounter++;
-      document.body.classList.add('global-drag-over');
-    }, false);
+    document.body.addEventListener(
+      'dragenter',
+      () => {
+        dragCounter++;
+        document.body.classList.add('global-drag-over');
+      },
+      false
+    );
 
-    document.body.addEventListener('dragleave', (e) => {
-      dragCounter--;
-      if (dragCounter === 0) {
+    document.body.addEventListener(
+      'dragleave',
+      () => {
+        dragCounter = Math.max(0, dragCounter - 1);
+        if (dragCounter === 0) {
+          document.body.classList.remove('global-drag-over');
+        }
+      },
+      false
+    );
+
+    document.body.addEventListener(
+      'drop',
+      (e) => {
+        dragCounter = 0;
         document.body.classList.remove('global-drag-over');
-      }
-    }, false);
 
-    document.body.addEventListener('drop', async (e) => {
-      dragCounter = 0;
-      document.body.classList.remove('global-drag-over');
-      
-      const files = e.dataTransfer.files;
-      if (files.length > 0) {
+        const files = e.dataTransfer?.files;
+        if (!files || files.length === 0) return;
+
         const file = files[0];
         if (this.webrtc && this.crypto && this.crypto.sharedKey) {
           this.sendFile(file);
         } else {
-          // Not connected, queue the file
-          const buffer = await file.arrayBuffer();
           this.pendingShares.push({
-            type: 'file',
-            name: file.name,
-            mime: inferMimeType(file.name, file.type),
-            size: file.size,
-            data: buffer,
+            type: 'file_ref',
+            file,
             timestamp: Date.now()
           });
-          toast.info(`📎 File queued. It will be sent once you connect.`);
+          toast.info('📎 File queued. It will be sent once you connect.');
         }
-      }
-    }, false);
+      },
+      false
+    );
   }
 
   showScreen(name) {
-    Object.values(this.screens).forEach(screen => {
+    Object.values(this.screens).forEach((screen) => {
       screen.element.classList.remove('active');
     });
-    
+
     if (!this.container.contains(this.screens[name].element)) {
       this.container.appendChild(this.screens[name].element);
     }
-    
+
     requestAnimationFrame(() => {
       this.screens[name].element.classList.add('active');
     });
 
     const connectionBadge = document.getElementById('connection-badge');
-    if (name === 'chat') {
-      connectionBadge.style.display = 'flex';
-    } else {
-      connectionBadge.style.display = 'none';
+    if (connectionBadge) {
+      connectionBadge.style.display = name === 'chat' ? 'flex' : 'none';
     }
   }
 
   async initConnection(roomCode, isHost) {
-    // Disconnect discovery signaling to free the WS connection
     if (this.discoverySignaling) {
       this.discoverySignaling.disconnect();
       this.discoverySignaling = null;
     }
 
+    if (this.webrtc) {
+      this.webrtc.close();
+      this.webrtc = null;
+    }
+
     this.webrtc = new WebRTCManager(SIGNALING_URL);
     this.crypto = new E2EEManager();
-    
     await this.crypto.generateKeyPair();
-    
+
     this.fileTransfer = new FileTransferManager(this.webrtc, this.crypto);
 
-    this.webrtc.onConnectionStateChange = (state) => this.handleConnectionState(state);
-    
+    let pubkeySent = false;
+    const sendLocalPubkey = async () => {
+      if (pubkeySent || !this.webrtc || !this.crypto) return;
+      pubkeySent = true;
+      const pubkey = await this.crypto.exportPublicKey();
+      this.webrtc.sendPubkey(pubkey);
+    };
+
+    this.webrtc.onConnectionStateChange = (state) => {
+      this.handleConnectionState(state, sendLocalPubkey);
+    };
+
+    this.webrtc.onControlOpen = () => {
+      sendLocalPubkey();
+    };
+
+    this.webrtc.onError = (err) => {
+      toast.error(err.message || 'Connection error');
+      this.disconnect();
+    };
+
     this.webrtc.onPubkeyReceived = async (peerPubkey) => {
-      console.log('Deriving shared E2EE key...');
       try {
         await this.crypto.deriveSharedKey(peerPubkey);
-        console.log('E2EE key derived successfully!');
-        toast.success("🔒 End-to-End Encryption Established");
+        toast.success('🔒 End-to-End Encryption Established');
         this.showScreen('chat');
-        this._sendPendingShares();
-        
-        // --- Resume Transfer Check ---
+        await this._sendPendingShares();
+
         const incomplete = await this.fileTransfer.checkForIncompleteTransfer();
         if (incomplete) {
-          toast.info(`Resuming transfer for ${incomplete.metadata.name}...`);
+          toast.info(`Incomplete transfer found for ${incomplete.metadata.name}.`);
           this.fileTransfer.sendResumeRequest(incomplete.fileId, incomplete.lastChunkIndex);
         }
       } catch (e) {
         console.error('Failed to derive shared key:', e);
-        toast.error("Failed to establish encryption.");
+        toast.error('Failed to establish encryption.');
       }
     };
 
@@ -238,79 +259,86 @@ export class App {
       try {
         const decryptedStr = await this.crypto.decryptToString(data);
         const parsed = JSON.parse(decryptedStr);
-        
+
         if (parsed.type === 'text') {
           this.screens.chat.addMessageToHistory(parsed.content, 'received');
           this.history.addEntry('text', parsed.content, 'received').catch(() => {});
-        } else if (parsed.type === 'file_start' || parsed.type === 'file_complete' || parsed.type === 'resume_ack') {
+        } else if (
+          parsed.type === 'file_start' ||
+          parsed.type === 'file_complete' ||
+          parsed.type === 'resume_ack'
+        ) {
           await this.fileTransfer.handleControlMessage(parsed);
         } else if (parsed.type === 'resume_request') {
           this.fileTransfer.handleResumeRequest(parsed.fileId, parsed.lastChunkIndex);
         }
       } catch (e) {
-        console.error("Failed to decrypt control message:", e);
+        console.error('Failed to decrypt control message:', e);
       }
     };
 
-    this.webrtc.onTransferMessage = async (data) => {
-      await this.fileTransfer.handleTransferMessage(data);
+    this.webrtc.onTransferMessage = (data) => {
+      this.fileTransfer.handleTransferMessage(data);
     };
 
     this.webrtc.onTransferBufferedAmountLow = () => {
       this.fileTransfer.handleBufferedAmountLow();
     };
-    
+
     this.fileTransfer.onProgress = (percent, isReceiving, metadata) => {
       if (!this.activeTransferUI) {
         this.activeTransferUI = this.screens.chat.createFileTransferElement(
-          metadata, 
+          metadata,
           isReceiving ? 'receiving' : 'sending'
         );
       }
       this.activeTransferUI.updateProgress(percent);
     };
-    
+
     this.fileTransfer.onComplete = (blob, metadata) => {
       if (this.activeTransferUI) {
         this.activeTransferUI.complete(blob);
         this.activeTransferUI = null;
       }
       if (metadata && metadata.name) {
-        this.history.addEntry('file', metadata.name, metadata.type === 'sent' ? 'sent' : 'received').catch(() => {});
+        this.history
+          .addEntry('file', metadata.name, metadata.type === 'sent' ? 'sent' : 'received')
+          .catch(() => {});
       }
     };
-    
-    this.fileTransfer.onError = (e) => {
-      toast.error("File transfer failed");
+
+    this.fileTransfer.onError = () => {
+      toast.error('File transfer failed');
       this.activeTransferUI = null;
     };
 
-    await this.webrtc.init(roomCode, isHost);
+    try {
+      await this.webrtc.init(roomCode, isHost);
+    } catch (e) {
+      console.error('Failed to initialize connection:', e);
+      toast.error(e.message || 'Failed to connect to signaling service');
+      this.disconnect();
+    }
   }
 
-  handleConnectionState(state) {
-    console.log('P2P Connection State:', state);
+  handleConnectionState(state, sendLocalPubkey) {
     if (state === 'connected') {
-      toast.info("P2P connected! Exchanging encryption keys...");
-      this.crypto.exportPublicKey().then(pubkey => {
-        this.webrtc.sendPubkey(pubkey);
-      });
+      toast.info('P2P connected! Exchanging encryption keys...');
+      sendLocalPubkey();
     } else if (state === 'failed') {
-      toast.error("Peer connection failed.");
+      toast.error('Peer connection failed. Please try again.');
       this.disconnect();
     } else if (state === 'peer_left') {
-      toast.error("Peer disconnected.");
+      toast.error('Peer disconnected.');
       this.disconnect();
     }
   }
 
   connectToNearbyDevice(device) {
     const code = generateRoomCode();
-    // Tell the discovery signaling to invite the peer
     if (this.discoverySignaling) {
       this.discoverySignaling.invitePeer(device.clientId, code);
     }
-    // Give it a tiny delay to ensure the invite_peer message is flushed before closing socket
     setTimeout(() => {
       this.createRoom(code);
     }, 150);
@@ -329,15 +357,16 @@ export class App {
       this.webrtc.close();
       this.webrtc = null;
     }
+    this.activeTransferUI = null;
+    this.screens.chat.clearHistory();
     this.showScreen('room');
     this.screens.room.render();
-    // Re-init discovery for nearby devices
     this._initDiscovery();
   }
 
   async sendText(text) {
-    if (!this.webrtc || !this.crypto.sharedKey) {
-      toast.error("Not connected or encryption not established.");
+    if (!this.webrtc || !this.crypto?.sharedKey) {
+      toast.error('Not connected or encryption not established.');
       return;
     }
     try {
@@ -346,37 +375,43 @@ export class App {
       this.webrtc.sendControlMessage(encrypted);
       this.history.addEntry('text', text, 'sent').catch(() => {});
     } catch (e) {
-      console.error("Error sending text:", e);
-      toast.error("Failed to send text.");
+      console.error('Error sending text:', e);
+      toast.error('Failed to send text.');
     }
   }
-  
+
   async sendFile(file) {
-    if (!this.webrtc || !this.crypto.sharedKey) {
-      toast.error("Not connected or encryption not established.");
+    if (!this.webrtc || !this.crypto?.sharedKey) {
+      toast.error('Not connected or encryption not established.');
       return;
     }
     try {
       await this.fileTransfer.startSending(file);
     } catch (e) {
-      console.error("Error starting file transfer:", e);
-      toast.error("Failed to send file.");
+      console.error('Error starting file transfer:', e);
+      toast.error('Failed to send file.');
     }
   }
 
   async _sendPendingShares() {
     if (this.pendingShares.length === 0) return;
-    
-    for (const share of this.pendingShares) {
+
+    const queue = [...this.pendingShares];
+    this.pendingShares = [];
+
+    for (const share of queue) {
       if (share.type === 'text') {
-        this.sendText(share.content);
+        await this.sendText(share.content);
         this.screens.chat.addMessageToHistory(share.content, 'sent');
+      } else if (share.type === 'file_ref' && share.file) {
+        await this.sendFile(share.file);
       } else if (share.type === 'file') {
-        const file = new File([share.data], share.name, { type: share.mime });
+        const file = new File([share.data], share.name, {
+          type: inferMimeType(share.name, share.mime)
+        });
         await this.sendFile(file);
       }
     }
-    this.pendingShares = [];
-    toast.success("Shared items sent!");
+    toast.success('Shared items sent!');
   }
 }
